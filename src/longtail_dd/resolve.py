@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .coingecko import CoinGeckoClient
+from .coingecko import CoinGeckoClient, CoinGeckoError
 
 _BASE58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -31,11 +31,26 @@ def resolve(client: CoinGeckoClient, query: str) -> ResolvedToken:
     if looks_like_address(query):
         return ResolvedToken(symbol=query[:8], name=query, coin_id=None, mint=query)
 
-    result = client.search(query)
+    try:
+        result = client.search(query)
+    except CoinGeckoError as exc:
+        raise ValueError(
+            f"could not search for {query!r}: {exc} "
+            "(check your network, or wait out a CoinGecko rate limit)"
+        ) from exc
     coins = result.get("coins") or []
     if not coins:
-        raise ValueError(f"no coin found for ticker {query!r}")
-    best = coins[0]
+        raise ValueError(
+            f"no coin found for ticker {query!r} — check the spelling, "
+            "or pass a Solana mint address instead"
+        )
+    # Prefer an exact ticker match: /search ranks by relevance, and a query
+    # like "JUP" can surface similarly-named coins above the real token.
+    query_up = query.upper()
+    best = next(
+        (c for c in coins if (c.get("symbol") or "").upper() == query_up),
+        coins[0],
+    )
     coin_id = best["id"]
     mint = None
     try:

@@ -1,5 +1,6 @@
 .env
 .venv/
+memos/
 __pycache__/
 *.pyc
 *.pyo

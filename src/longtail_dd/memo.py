@@ -12,6 +12,25 @@ from dataclasses import dataclass, field
 COINGECKO_ATTRS = "Data: CoinGecko API — https://www.coingecko.com/en/api"
 
 
+def fmt_price(value: float) -> str:
+    """Adaptive price formatting: $1.21 stays $1.21, $0.00000191 keeps its digits.
+
+    Fixed 6-decimal formatting silently rounded micro-cap prices to $0.000002
+    (BONK's real price is ~$0.00000191) — a rounding error bigger than the
+    price itself for sub-cent tokens.
+    """
+    if value >= 1000:
+        return f"${value:,.2f}"
+    if value >= 1:
+        return f"${value:.8g}"
+    # Sub-dollar: fixed-point so 0.00000191 never becomes 1.91e-06.
+    return "$" + f"{value:.10f}".rstrip("0").rstrip(".")
+
+
+def fmt_usd(value: float) -> str:
+    return f"${value:,.0f}"
+
+
 @dataclass
 class Figure:
     label: str
@@ -32,6 +51,7 @@ class Memo:
     flags: list[str] = field(default_factory=list)
     unavailable: list[str] = field(default_factory=list)
     comparables: list[dict] = field(default_factory=list)
+    generated_at: str = ""  # e.g. "2026-12-08 20:45 WIB" — when this memo was built
 
 
 def verdict_for(score: int) -> str:
@@ -53,8 +73,21 @@ def score_token(
     holder_count: int | None,
     liquidity_usd: float | None,
     change_24h: float | None,
+    # -- public-market signals (all from /coins/{id} market_data, keyless) --
+    market_cap_usd: float | None = None,
+    volume_24h_usd: float | None = None,
+    change_7d: float | None = None,
+    ath_change_pct: float | None = None,
+    circulating_pct: float | None = None,
+    range_swing_7d_pct: float | None = None,
 ) -> tuple[int, list[str]]:
-    """Rule-based 0–100 score. Each rule is shown in the memo with its reason."""
+    """Rule-based 0–100 score. Each rule is shown in the memo with its reason.
+
+    Base 50. Onchain rules (GT Score, authorities, concentration, liquidity)
+    only move the score when the Analyst key supplies them; in public mode
+    the market rules below do the calibration instead, so two tokens with
+    different market profiles do NOT both land on a flat 50/100.
+    """
     score = 50
     reasons: list[str] = []
 
@@ -112,6 +145,59 @@ def score_token(
     if change_24h is not None and abs(change_24h) > 50:
         reasons.append(f"24h move {change_24h:+.1f}% — extreme volatility, not scored")
 
+    # -- public-market calibration (keyless, from /coins/{id} market_data) --
+    if market_cap_usd is not None:
+        if market_cap_usd >= 1_000_000_000:
+            score += 10
+            reasons.append(f"Market cap ${market_cap_usd:,.0f} (≥$1B, established): +10 pts")
+        elif market_cap_usd >= 100_000_000:
+            score += 5
+            reasons.append(f"Market cap ${market_cap_usd:,.0f} (≥$100M): +5 pts")
+        elif market_cap_usd < 1_000_000:
+            score -= 10
+            reasons.append(f"Market cap ${market_cap_usd:,.0f} (<$1M, micro-cap): -10 pts")
+        elif market_cap_usd < 10_000_000:
+            score -= 5
+            reasons.append(f"Market cap ${market_cap_usd:,.0f} (<$10M, small): -5 pts")
+        else:
+            reasons.append(f"Market cap ${market_cap_usd:,.0f}: 0 pts")
+    else:
+        reasons.append("Market cap not available: 0 pts")
+
+    if market_cap_usd and volume_24h_usd is not None:
+        turnover = volume_24h_usd / market_cap_usd if market_cap_usd else 0
+        if turnover >= 0.10:
+            score += 5
+            reasons.append(f"24h turnover {turnover:.0%} of market cap (liquid): +5 pts")
+        elif turnover < 0.01:
+            score -= 5
+            reasons.append(f"24h turnover {turnover:.1%} of market cap (thin trading): -5 pts")
+        else:
+            reasons.append(f"24h turnover {turnover:.1%} of market cap: 0 pts")
+
+    if change_7d is not None:
+        if change_7d < -20:
+            score -= 5
+            reasons.append(f"7d change {change_7d:+.1f}% (downtrend): -5 pts")
+        elif change_7d > 100:
+            reasons.append(f"7d change {change_7d:+.1f}% — parabolic, flagged not scored")
+        else:
+            reasons.append(f"7d change {change_7d:+.1f}%: 0 pts")
+
+    if ath_change_pct is not None and ath_change_pct <= -95:
+        score -= 5
+        reasons.append(f"{ath_change_pct:.1f}% below all-time high (deep drawdown): -5 pts")
+
+    if circulating_pct is not None and circulating_pct < 50:
+        score -= 5
+        reasons.append(
+            f"Only {circulating_pct:.0f}% of supply circulating (unlock overhang): -5 pts"
+        )
+
+    if range_swing_7d_pct is not None and range_swing_7d_pct > 60:
+        score -= 5
+        reasons.append(f"7d high-low swing {range_swing_7d_pct:.0f}% (very choppy): -5 pts")
+
     return max(0, min(100, score)), reasons
 
 
@@ -121,9 +207,10 @@ def render_markdown(memo: Memo) -> str:
         "",
         f"**Verdict: {memo.score}/100 — {memo.verdict}**",
         "",
-        "## Score breakdown",
-        "",
     ]
+    if memo.generated_at:
+        lines += [f"_Generated {memo.generated_at} from live CoinGecko API data._", ""]
+    lines += ["## Score breakdown", ""]
     for reason in memo.reasons:
         lines.append(f"- {reason}")
     lines += ["", "## Key figures", ""]
@@ -140,9 +227,11 @@ def render_markdown(memo: Memo) -> str:
     if memo.comparables:
         lines += ["", "## Same-category comparables", ""]
         for comp in memo.comparables:
+            chg = comp.get("price_change_percentage_24h")
+            chg_txt = f", {chg:+.1f}% (24h)" if isinstance(chg, (int, float)) else ""
             lines.append(
                 f"- {comp.get('name')} ({comp.get('symbol', '').upper()}): "
-                f"market cap ${comp.get('market_cap', 0):,.0f}"
+                f"market cap ${comp.get('market_cap', 0):,.0f}{chg_txt}"
             )
     lines += [
         "",

@@ -3,6 +3,10 @@
 Runs the due-diligence pipeline and writes a markdown memo. Any figure the
 API cannot supply (e.g. onchain endpoints without an API key) is reported as
 unavailable — never invented.
+
+Watch mode: `dd --watch BONK --interval 300` re-builds the memo every
+interval and writes a timestamped copy each time, so a token can be tracked
+over a session without re-running the command by hand.
 """
 
 from __future__ import annotations
@@ -10,6 +14,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
+from datetime import datetime, timedelta, timezone
 
 try:
     from dotenv import load_dotenv
@@ -19,20 +25,57 @@ except ImportError:
     pass
 
 from .coingecko import CoinGeckoClient, CoinGeckoError, _KeyRequired
-from .memo import Figure, Memo, render_markdown, score_token, verdict_for
-from .resolve import resolve
+from .memo import Figure, Memo, fmt_price, fmt_usd, render_markdown, score_token, verdict_for
+from .resolve import ResolvedToken, resolve
 
 NETWORK = "solana"
+WIB = timezone(timedelta(hours=7))
 
 
-def build_memo(client: CoinGeckoClient, query: str) -> Memo:
-    token = resolve(client, query)
+def now_wib() -> str:
+    return datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
+
+
+def _pick_category(categories: list[str]) -> str | None:
+    """Choose the most informative category for comparables.
+
+    Preference order: a specific Solana category ("Solana Meme" → TRUMP/PENGU
+    for BONK) > any non-ecosystem category ("Decentralized Exchange (DEX)"
+    for JUP) > a Solana ecosystem category > the first category. The generic
+    "Solana Ecosystem" top list is just USDT/USDC/SOL and says nothing about
+    the token, so it is only a fallback.
+    """
+    if not categories:
+        return None
+    sol_specific = [c for c in categories if "Solana" in c and not c.endswith("Ecosystem")]
+    if sol_specific:
+        return sol_specific[0]
+    non_eco = [c for c in categories if not c.endswith("Ecosystem")]
+    if non_eco:
+        return non_eco[0]
+    sol = [c for c in categories if "Solana" in c]
+    return sol[0] if sol else categories[0]
+
+
+def _num(value):
+    return value if isinstance(value, (int, float)) else None
+
+
+def build_memo(
+    client: CoinGeckoClient, query: str, token: ResolvedToken | None = None
+) -> Memo:
+    token = token or resolve(client, query)
     figures: list[Figure] = []
     flags: list[str] = []
     unavailable: list[str] = []
+    comparables: list[dict] = []
 
     price = change_24h = None
-    market_cap = None
+    market_cap = volume_24h = None
+    change_7d = change_30d = None
+    ath_change_pct = None
+    circulating_pct = None
+    range_swing_7d = None
     gt_score = None
     mint_auth = freeze_auth = None
     holder_count = None
@@ -41,14 +84,15 @@ def build_memo(client: CoinGeckoClient, query: str) -> Memo:
 
     # Public: price + market data (works keyless).
     if token.coin_id:
+        coin_detail: dict | None = None
         try:
             data = client.simple_price([token.coin_id])
             entry = data.get(token.coin_id, {})
-            price = entry.get("usd")
-            change_24h = entry.get("usd_24h_change")
+            price = _num(entry.get("usd"))
+            change_24h = _num(entry.get("usd_24h_change"))
             if price is not None:
                 figures.append(
-                    Figure("Price (USD)", f"${price:,.6f}",
+                    Figure("Price (USD)", fmt_price(price),
                            "GET /simple/price (CoinGecko API)")
                 )
             if change_24h is not None:
@@ -57,15 +101,90 @@ def build_memo(client: CoinGeckoClient, query: str) -> Memo:
                            "GET /simple/price (CoinGecko API)")
                 )
             coin = client.coin(token.coin_id)
+            coin_detail = coin
             md = coin.get("market_data") or {}
-            market_cap = (md.get("market_cap") or {}).get("usd")
+            market_cap = _num((md.get("market_cap") or {}).get("usd"))
+            volume_24h = _num((md.get("total_volume") or {}).get("usd"))
+            change_7d = _num((md.get("price_change_percentage_7d_in_currency") or {}).get("usd"))
+            change_30d = _num((md.get("price_change_percentage_30d_in_currency") or {}).get("usd"))
+            ath_change_pct = _num((md.get("ath_change_percentage") or {}).get("usd"))
+            circ = _num(md.get("circulating_supply"))
+            total = _num(md.get("total_supply")) or _num(md.get("max_supply"))
+            if circ is not None and total:
+                circulating_pct = circ / total * 100
             if market_cap:
                 figures.append(
-                    Figure("Market cap", f"${market_cap:,.0f}",
+                    Figure("Market cap", fmt_usd(market_cap),
+                           f"GET /coins/{token.coin_id} (CoinGecko API)")
+                )
+            if volume_24h:
+                figures.append(
+                    Figure("24h volume", fmt_usd(volume_24h),
+                           f"GET /coins/{token.coin_id} (CoinGecko API)")
+                )
+            if change_7d is not None:
+                figures.append(
+                    Figure("7d change", f"{change_7d:+.2f}%",
+                           f"GET /coins/{token.coin_id} (CoinGecko API)")
+                )
+            if change_30d is not None:
+                figures.append(
+                    Figure("30d change", f"{change_30d:+.2f}%",
+                           f"GET /coins/{token.coin_id} (CoinGecko API)")
+                )
+            if ath_change_pct is not None:
+                figures.append(
+                    Figure("vs all-time high", f"{ath_change_pct:+.1f}%",
+                           f"GET /coins/{token.coin_id} (CoinGecko API)")
+                )
+            if circulating_pct is not None:
+                figures.append(
+                    Figure("Supply circulating", f"{circulating_pct:.1f}%",
                            f"GET /coins/{token.coin_id} (CoinGecko API)")
                 )
         except CoinGeckoError as exc:
             unavailable.append(f"Market data: {exc}")
+
+        # 7d price range from the public chart endpoint (keyless).
+        try:
+            now = datetime.now(timezone.utc)
+            chart = client.market_chart_range(
+                token.coin_id,
+                int((now - timedelta(days=7)).timestamp()),
+                int(now.timestamp()),
+            )
+            prices = [p[1] for p in chart.get("prices", []) if len(p) == 2]
+            if len(prices) >= 2:
+                lo, hi = min(prices), max(prices)
+                if lo > 0:
+                    range_swing_7d = (hi - lo) / lo * 100
+                    figures.append(
+                        Figure("7d range", f"{fmt_price(lo)} – {fmt_price(hi)}",
+                               f"GET /coins/{token.coin_id}/market_chart/range")
+                    )
+                if change_7d is None and prices[0] > 0:
+                    change_7d = (prices[-1] / prices[0] - 1) * 100
+        except CoinGeckoError:
+            pass  # chart is garnish; the memo stands without it
+
+        # Same-category comparables (public /coins/markets, keyless).
+        # Reuses the coin detail fetched above — no extra /coins/{id} call.
+        try:
+            if coin_detail is None:
+                coin_detail = client.coin(token.coin_id)
+            categories = coin_detail.get("categories") or []
+            category = _pick_category(categories)
+            category_id = client.category_id(category) if category else None
+            if category_id:
+                rows = client.markets_by_category(category_id, per_page=5)
+                comparables = [
+                    r for r in rows
+                    if (r.get("id") or "") != token.coin_id
+                ][:3]
+        except CoinGeckoError as exc:
+            # Comparables are context, not a failure — but say so on stderr
+            # instead of failing silently, so a missing section is explainable.
+            print(f"NOTE: comparables unavailable: {exc}", file=sys.stderr)
 
     # Onchain: needs a key on the public base URL (Analyst on pro).
     if token.mint:
@@ -138,6 +257,12 @@ def build_memo(client: CoinGeckoClient, query: str) -> Memo:
         holder_count=holder_count,
         liquidity_usd=liquidity,
         change_24h=change_24h,
+        market_cap_usd=market_cap,
+        volume_24h_usd=volume_24h,
+        change_7d=change_7d,
+        ath_change_pct=ath_change_pct,
+        circulating_pct=circulating_pct,
+        range_swing_7d_pct=range_swing_7d,
     )
     return Memo(
         symbol=token.symbol,
@@ -150,6 +275,8 @@ def build_memo(client: CoinGeckoClient, query: str) -> Memo:
         figures=figures,
         flags=flags,
         unavailable=unavailable,
+        comparables=comparables,
+        generated_at=now_wib(),
     )
 
 
@@ -159,6 +286,78 @@ def wallet_holdings(client: CoinGeckoClient, address: str, top_n: int) -> list[d
     rows = data.get("data") or []
     rows.sort(key=lambda r: (r.get("attributes", {}).get("value_usd") or 0), reverse=True)
     return rows[:top_n]
+
+
+def _price_of(memo: Memo) -> str:
+    for fig in memo.figures:
+        if fig.label == "Price (USD)":
+            return fig.value
+    return "n/a"
+
+
+def watch_loop(
+    client: CoinGeckoClient,
+    query: str,
+    interval: int,
+    runs: int,
+    out_dir: str,
+) -> int:
+    """Re-build one token's memo every `interval` seconds.
+
+    Resolves the token once, then reuses it (fewer API calls per tick, and
+    the watch survives a single failed tick instead of dying on it).
+    `runs=0` means watch forever (Ctrl-C to stop).
+    """
+    try:
+        token = resolve(client, query)
+    except (CoinGeckoError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    os.makedirs(out_dir, exist_ok=True)
+    print(
+        f"Watching {token.name} ({token.symbol}) every {interval}s"
+        + (f" for {runs} run(s)" if runs else " (Ctrl-C to stop)")
+        + f" — memos to {out_dir}/",
+        file=sys.stderr,
+    )
+    last_price: float | None = None
+    run_no = 0
+    while True:
+        run_no += 1
+        stamp = datetime.now(WIB).strftime("%Y%m%d-%H%M%S")
+        try:
+            memo = build_memo(client, query, token=token)
+        except (CoinGeckoError, ValueError) as exc:
+            print(f"[{now_wib()}] tick failed: {exc} — retrying next interval",
+                  file=sys.stderr)
+            if runs and run_no >= runs:
+                return 0
+            time.sleep(interval)
+            continue
+        fname = os.path.join(out_dir, f"memo-{memo.symbol}-{stamp}.md")
+        with open(fname, "w", encoding="utf-8") as fh:
+            fh.write(render_markdown(memo) + "\n")
+        price_txt = _price_of(memo)
+        try:
+            price_val = float(price_txt.replace("$", "").replace(",", ""))
+        except ValueError:
+            price_val = None
+        delta = ""
+        if price_val is not None and last_price:
+            delta = f" ({(price_val / last_price - 1) * 100:+.2f}% since last check)"
+        if price_val is not None:
+            last_price = price_val
+        print(
+            f"[{now_wib()}] {memo.symbol} {price_txt} "
+            f"score {memo.score}/100 {memo.verdict.split(' — ')[0]}{delta} → {fname}"
+        )
+        if runs and run_no >= runs:
+            return 0
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            print("\nWatch stopped.", file=sys.stderr)
+            return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,6 +371,14 @@ def main(argv: list[str] | None = None) -> int:
     dd.add_argument("--wallet", help="Solana wallet address: memo your top holdings")
     dd.add_argument("--top", type=int, default=5, help="holdings to cover in wallet mode")
     dd.add_argument("--out", help="output markdown file (default: stdout)")
+    dd.add_argument("--watch", action="store_true",
+                    help="re-build the memo every --interval seconds")
+    dd.add_argument("--interval", type=int, default=300,
+                    help="watch interval in seconds (default 300, min 30)")
+    dd.add_argument("--runs", type=int, default=0,
+                    help="watch runs then stop (default 0 = until Ctrl-C)")
+    dd.add_argument("--out-dir", default="memos",
+                    help="watch mode output directory (default: memos/)")
     args = parser.parse_args(argv)
 
     client = CoinGeckoClient()
@@ -181,6 +388,19 @@ def main(argv: list[str] | None = None) -> int:
             "Onchain sections will be marked unavailable, not invented.",
             file=sys.stderr,
         )
+
+    if args.watch:
+        if not args.query:
+            parser.error("--watch needs a ticker or mint to watch")
+        if args.interval < 30:
+            print("NOTE: interval below 30s risks the public rate limit; using 30s.",
+                  file=sys.stderr)
+            args.interval = 30
+        try:
+            return watch_loop(client, args.query, args.interval, args.runs, args.out_dir)
+        except KeyboardInterrupt:
+            print("\nWatch stopped.", file=sys.stderr)
+            return 0
 
     memos: list[Memo] = []
     if args.wallet:

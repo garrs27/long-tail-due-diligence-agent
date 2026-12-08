@@ -23,6 +23,20 @@ live −10 · top-10 holders <20% +10 / >50% −15 · liquidity ≥$1M +10 /
 <$50k −10 · holders <100 −5. 24h move beyond ±50% is flagged, not scored.
 Verdict bands: ≥75 solid, ≥50 mixed, ≥25 risky, <25 avoid.
 
+**Public-mode calibration (8 Dec, no Analyst key yet):** onchain rules only
+move the score when the key supplies them, so without the key every token
+used to land on a flat 50/100. Keyless market data now calibrates instead —
+market cap ≥$1B +10 / ≥$100M +5 / <$10M −5 / <$1M −10 · 24h turnover
+≥10% of market cap +5 / <1% −5 · 7d change <−20% −5 · >95% below ATH −5 ·
+<50% of supply circulating −5 · 7d high-low swing >60% −5. All rules come
+from `/coins/{id}` market_data + `/market_chart/range` (public). A public
+memo therefore still separates a $169M liquid token (BONK: 55/100) from a
+micro-cap thin one, while every onchain line stays honestly "not available".
+
+Price formatting is adaptive (`fmt_price`): sub-cent prices keep full
+precision ($0.00000193, not $0.000002) — fixed 6-decimal rounding used to
+erase the price itself for micro-cap tokens.
+
 ## How this differs from the Builder Kit market-agent recipe
 
 The kit recipe is a 24/7 news brief for a wallet: headlines + movers linked to
@@ -37,9 +51,10 @@ code is reused.
 | When | What | Owner |
 | --- | --- | --- |
 | 8 Dec (this run) | Phase 1: scaffold, README, client+CLI skeleton, public-mode memo proven live | builder |
-| 9 Dec | Browser task: Superteam Earn profile `garrs-fleet` (wallet `DfXLigikvLMZtasF8ssifTFww2o3dKJhBYtnWYpTafkB`, sign-in only, no personal data) → then Tally form (email figterdisco, name `garrs-fleet`, country Indonesia, GitHub garrs27) → key to `~/.config/long-tail/` mode 600 | parent / browser |
-| 9–10 Dec | Phase 2: wire Analyst endpoints (top_holders, megafilter, trades, wallet PnL), 7d chart + comparables, live memos for 3+ tokens, fix scoring on real data | builder |
-| 11–12 Dec | Phase 3: polish CLI UX, `--watch` loop (re-memo on move), error handling, 2–4 screenshots/GIFs of real runs into `docs/screenshots/` | builder |
+| 8 Dec (this run, continued) | Phase 2/3 partial, keyless only: `--watch` loop, public-mode score calibration, 7d range + comparables, adaptive price formatting, live memos BONK/JUP/RAY, 3 real-run screenshots | builder |
+| 9 Dec | Browser task: Superteam Earn profile `garrs-fleet` (wallet `DfXLigikvLMZtasF8ssifTFww2o3dKJhBYtnWYpTafkB`, sign-in only, no personal data) → then Tally form (email figterdisco, name `garrs-fleet`, country Indonesia, GitHub garrs27) → key to `~/.config/long-tail/` mode 600 — **BLOCKED 8 Dec 20:34–20:37 WIB: Cloudflare Turnstile failed deterministically on 2 browser profiles + 2 environment moves; retry belongs to another run, NOT this one** | parent / browser |
+| 9–10 Dec | Phase 2 remainder: wire Analyst endpoints (top_holders, megafilter, trades, wallet PnL) once the key lands, re-score memos on real onchain data | builder |
+| 11–12 Dec | Phase 3 remainder: CLI UX polish, error handling, demo GIF if useful | builder |
 | 13 Dec | Phase 4: README final, demo video ≤3 min (NOT phase 1), submit dry-run checklist | builder + Garrs (video voice if needed) |
 | 14–15 Dec | Buffer + submit via Superteam Earn listing before 15 Dec 23:59 UTC | builder + Garrs |
 

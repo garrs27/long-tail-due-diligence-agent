@@ -46,6 +46,7 @@ class CoinGeckoClient:
     def get(self, path: str, params: dict | None = None) -> dict:
         url = f"{self.base_url}{path}"
         last_exc: Exception | None = None
+        rate_limited = False
         for attempt in range(3):
             try:
                 resp = self.session.get(url, params=params, timeout=self.timeout)
@@ -54,6 +55,7 @@ class CoinGeckoClient:
                 time.sleep(2 * (attempt + 1))
                 continue
             if resp.status_code == 429:
+                rate_limited = True
                 time.sleep(10 * (attempt + 1))
                 continue
             if resp.status_code == 401:
@@ -61,6 +63,12 @@ class CoinGeckoClient:
             if not resp.ok:
                 raise CoinGeckoError(f"{resp.status_code} on {path}: {resp.text[:300]}")
             return resp.json()
+        if rate_limited:
+            raise CoinGeckoError(
+                f"CoinGecko rate limit (429) on {path} after 3 retries: the keyless "
+                "public API allows roughly 5–15 calls/min. Wait a minute and retry, "
+                "or set COINGECKO_API_KEY for the higher Analyst allowance."
+            )
         raise CoinGeckoError(f"network error on {path}: {last_exc}")
 
     # -- public endpoints (work keyless) -------------------------------------
@@ -107,6 +115,26 @@ class CoinGeckoClient:
 
     def categories(self) -> list:
         return self.get("/coins/categories")
+
+    def category_id(self, name: str) -> str | None:
+        """Map a category display name ('Solana Meme') to its markets id.
+
+        /coins/markets takes the id ('solana-meme-coins'), while /coins/{id}
+        only reports the display name — the lookup bridges the two.
+        Result is cached on the client (watch mode reuses it across ticks).
+        """
+        if not hasattr(self, "_category_ids"):
+            self._category_ids = None
+        if self._category_ids is None:
+            try:
+                self._category_ids = {
+                    c.get("name"): c.get("id")
+                    for c in self.categories()
+                    if c.get("name") and c.get("id")
+                }
+            except CoinGeckoError:
+                self._category_ids = {}
+        return self._category_ids.get(name)
 
     # -- onchain endpoints (need a key on the public base; Analyst on pro) ---
     def token_info(self, network: str, address: str) -> dict:
